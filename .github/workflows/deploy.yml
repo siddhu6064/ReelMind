@@ -1,0 +1,174 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main      # → production
+      - develop   # → staging
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IS_PRODUCTION: ${{ github.ref == 'refs/heads/main' }}
+
+jobs:
+  # ── Determine environment ──────────────────────────────────────────────────
+  set-env:
+    name: Set environment
+    runs-on: ubuntu-latest
+    outputs:
+      environment: ${{ steps.env.outputs.environment }}
+      api_url: ${{ steps.env.outputs.api_url }}
+    steps:
+      - id: env
+        run: |
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "environment=production" >> $GITHUB_OUTPUT
+            echo "api_url=https://api.reelmind.app" >> $GITHUB_OUTPUT
+          else
+            echo "environment=staging" >> $GITHUB_OUTPUT
+            echo "api_url=https://staging.api.reelmind.app" >> $GITHUB_OUTPUT
+          fi
+
+  # ── Run CI first ───────────────────────────────────────────────────────────
+  ci-gate:
+    name: CI gate
+    needs: set-env
+    uses: ./.github/workflows/ci.yml
+
+  # ── Deploy API to Railway ──────────────────────────────────────────────────
+  deploy-api:
+    name: Deploy API → Railway (${{ needs.set-env.outputs.environment }})
+    runs-on: ubuntu-latest
+    needs: [set-env, ci-gate]
+    environment: ${{ needs.set-env.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Railway CLI
+        run: npm install -g @railway/cli
+
+      - name: Deploy API service
+        run: |
+          railway up \
+            --service reelmind-api \
+            --environment ${{ needs.set-env.outputs.environment }}
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - name: Deploy Worker service
+        run: |
+          railway up \
+            --service reelmind-worker \
+            --environment ${{ needs.set-env.outputs.environment }}
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - name: Wait for health check
+        run: |
+          echo "Waiting for API to be healthy..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              "${{ needs.set-env.outputs.api_url }}/health" || echo "000")
+            echo "Attempt $i: HTTP $STATUS"
+            if [ "$STATUS" = "200" ]; then
+              echo "API is healthy"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "API health check failed after 2 minutes"
+          exit 1
+
+  # ── Deploy Web to Vercel ───────────────────────────────────────────────────
+  deploy-web:
+    name: Deploy Web → Vercel (${{ needs.set-env.outputs.environment }})
+    runs-on: ubuntu-latest
+    needs: [set-env, ci-gate]
+    environment: ${{ needs.set-env.outputs.environment }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '9'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Deploy to Vercel
+        run: |
+          if [ "${{ needs.set-env.outputs.environment }}" = "production" ]; then
+            npx vercel deploy --prod \
+              --token ${{ secrets.VERCEL_TOKEN }} \
+              --yes
+          else
+            npx vercel deploy \
+              --token ${{ secrets.VERCEL_TOKEN }} \
+              --yes
+          fi
+        env:
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+          VITE_API_URL: ${{ needs.set-env.outputs.api_url }}
+          VITE_WS_URL: ${{ needs.set-env.outputs.api_url == 'https://api.reelmind.app' && 'wss://api.reelmind.app' || 'wss://staging.api.reelmind.app' }}
+          VITE_CLERK_PUBLISHABLE_KEY: ${{ secrets.VITE_CLERK_PUBLISHABLE_KEY }}
+          VITE_POSTHOG_KEY: ${{ secrets.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_HOST: https://app.posthog.com
+
+  # ── Post-deploy smoke test ─────────────────────────────────────────────────
+  smoke-test:
+    name: Smoke test (${{ needs.set-env.outputs.environment }})
+    runs-on: ubuntu-latest
+    needs: [set-env, deploy-api, deploy-web]
+    if: always() && needs.deploy-api.result == 'success'
+
+    steps:
+      - name: Health check — API liveness
+        run: |
+          curl -f "${{ needs.set-env.outputs.api_url }}/health" \
+            -H "Accept: application/json" | jq .
+
+      - name: Health check — API readiness
+        run: |
+          curl -f "${{ needs.set-env.outputs.api_url }}/health/ready" \
+            -H "Accept: application/json" | jq .
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "Smoke test failed on ${{ needs.set-env.outputs.environment }}"
+          echo "API URL: ${{ needs.set-env.outputs.api_url }}"
+          # Add Slack/email notification here if needed
+
+  # ── Tag production release ─────────────────────────────────────────────────
+  tag-release:
+    name: Tag release
+    runs-on: ubuntu-latest
+    needs: [set-env, smoke-test]
+    if: needs.set-env.outputs.environment == 'production' && needs.smoke-test.result == 'success'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create release tag
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TIMESTAMP=$(date -u +%Y%m%d%H%M)
+          TAG="v${VERSION}-${TIMESTAMP}"
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git tag -a "$TAG" -m "Production deploy: $TAG"
+          git push origin "$TAG"
+          echo "Tagged: $TAG"
